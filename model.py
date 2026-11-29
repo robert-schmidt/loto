@@ -358,7 +358,6 @@ CATS = {
 PAYOUT = 0.40  # share of sales paid into prize funds: fund/sales = 0.400 for all three games (checked Oct 2026)
 MIN_WIN = {"649": (3, None), "540": (4, None), "joker": (3, 1)}  # fewest hits that pay (without, with Joker)
 TICKETS = 100  # ranked single tickets generated (and saved) per draw
-HOLDOUT = 150
 
 
 def cat_probs(key, n, d, pick, xn):
@@ -425,60 +424,139 @@ def poisson_fit(rows, ridge, iters=40):
     return th
 
 
-def deviance(rows, th):
-    dev = 0.0
-    for y, off, feats in rows:
-        mu = math.exp(off + sum(th[j] * w for j, w in feats))
-        dev += 2 * ((y * math.log(y / mu) if y else 0) - (y - mu))
-    return dev
+PATTERNS = ("540", "joker")  # fitted line patterns; on 6/49 they added nothing to payouts (backtest 2017-2026)
+CLOSE = (1, 2, 3)            # players avoid putting numbers this close together on one line
 
 
-def fit_popularity(key, n, d, pick, xn, prizes):
-    """Winners_c ~ Poisson(sales x P(c) x exp(cat + year + k/m x sum of drawn numbers' popularity [+ Joker's])).
-    Why k/m: a category-k winner holds k of the m drawn numbers, so on log scale they carry k/m of the set's
-    popularity. That same scale makes a full ticket's popularity the plain sum, which the jackpot split needs."""
+def recency(draws, n, extra=False):
+    """Per draw (and one more for the next draw): log(draws since each number, or Joker ball, last came out),
+    as known before that draw. Not seen yet = the longest gap so far."""
+    last, out = [None] * (n + 1), []
+    for i in range(len(draws) + 1):
+        cap = max((i - t for t in last[1:] if t is not None), default=1)
+        out.append([0.0] + [math.log(i - t if t is not None else cap) for t in last[1:]])
+        if i < len(draws):
+            for x in ([draws[i]["extra"]] if extra else draws[i]["nums"]):
+                if x:
+                    last[x] = i
+    return out
+
+
+def fit_popularity(key, n, d, pick, xn, prizes, draws):
+    """Winners_c ~ Poisson(sales x P(c) x exp(cat + year + popularity of what a category-c winner holds)).
+    A category-c winner holds k of the m drawn numbers (S) and pick-k of the n-m others, so a number's popularity
+    counts k/m if drawn and (pick-k)/(n-m) if not; the second part is shared by every draw except for what S
+    takes out of it, hence the weight k/m - (pick-k)/(n-m). On 5/40 and Joker the fit also learns line patterns
+    from the winner counts: pairs 1-3 apart (avoided), numbers from the previous draw (avoided, not replayed),
+    log draws since a number last came out, the Joker ball's gap, and the Joker ball repeating a line number.
+    Pair features count close pairs inside S, across S and outside S, each with its pair weight.
+    ponytail: 6/49 keeps plain k/m number weights and no patterns (the richer form tied there)."""
     probs, sales = cat_probs(key, n, d, pick, xn), sales_series(prizes)
     years = sorted({p["date"][:4] for p in prizes})
-    cats = list(CATS[key])
+    cats, pat = list(CATS[key]), key in PATTERNS
     ci = {c: n + (xn or 0) + i for i, c in enumerate(cats)}
     yi = {y: n + (xn or 0) + len(cats) + i for i, y in enumerate(years)}
-    draws = []
+    names = ([f"d{k}" for k in CLOSE] + ["last", "gap"] + (["jgap", "jin"] if xn else [])) if pat else []
+    pi = {nm: n + (xn or 0) + len(cats) + len(years) + i for i, nm in enumerate(names)}
+    at = {(r["date"], r["seq"]): i for i, r in enumerate(draws)}
+    gap, jgap = recency(draws, n) if pat else None, recency(draws, xn, True) if pat and xn else None
+    rows, used = [], 0
     for p in prizes:
-        s = sales.get((p["date"], p["seq"]))
-        if not s or not p["nums"]:
+        s, i = sales.get((p["date"], p["seq"])), at.get((p["date"], p["seq"]))
+        if not s or not p["nums"] or not i:
             continue
-        rows = []
+        used += 1
+        prev = set(draws[i - 1]["nums"])
         for c, (w, v, r) in p["cats"].items():
             if c not in CATS[key]:
                 continue
             k, first5, j = CATS[key][c]
             S = p["nums"][:5] if first5 else p["nums"]
-            feats = [(x - 1, k / len(S)) for x in S] + [(ci[c], 1.0), (yi[p["date"][:4]], 1.0)]
-            if j and p["extra"]:
-                feats.append((n + p["extra"] - 1, 1.0))
+            m, inS = len(S), set(S)
+            qi, qo = k / m, (pick - k) / (n - m)
+            feats = [(x - 1, qi - qo if pat else qi) for x in S] + [(ci[c], 1.0), (yi[p["date"][:4]], 1.0)]
+            e = p["extra"]
+            if xn and e and (j or pat):
+                feats.append((n + e - 1, 1.0 if j else -1 / (xn - 1)))
+            if pat:
+                qii, qoo = k * (k - 1) / (m * (m - 1)), (pick - k) * (pick - k - 1) / ((n - m) * (n - m - 1))
+                for dd in CLOSE:
+                    both = sum(x + dd in inS for x in S)
+                    one = sum((x + dd <= n and x + dd not in inS) + (x - dd >= 1 and x - dd not in inS) for x in S)
+                    feats.append((pi[f"d{dd}"], qii * both + qi * qo * one + qoo * (n - dd - both - one)))
+                h, gs = len(inS & prev), sum(gap[i][x] for x in S)
+                feats.append((pi["last"], qi * h + qo * (len(prev) - h)))
+                feats.append((pi["gap"], qi * gs + qo * (sum(gap[i]) - gs)))
+                if xn and e:
+                    fj, lo = (1.0 if j else -1 / (xn - 1)), sum(x <= xn for x in S) - (e in inS)
+                    feats.append((pi["jgap"], fj * (jgap[i][e] - sum(jgap[i]) / xn)))
+                    feats.append((pi["jin"], (qi if e in inS else qo) if j else (lo * qi + (xn - 1 - lo) * qo) / (xn - 1)))
             rows.append((w, math.log(s / p.get("price", 1) * probs[c]), feats))
-        draws.append(rows)
-    if len(draws) < 300:
+    if used < 300:
         return None
-    P = n + (xn or 0) + len(cats) + len(years)
-    ridge = [10.0] * (n + (xn or 0)) + [1e-6] * len(cats) + [1.0] * len(years)
-    flat = lambda ds: [r for rows in ds for r in rows]
-    train, test = flat(draws[:-HOLDOUT]), flat(draws[-HOLDOUT:])
-    null_ridge = ridge[:]
-    for j in range(n + (xn or 0)):
-        null_ridge[j] = 1e12  # null model: pins every number's popularity at 0
-    full, null = poisson_fit(train, ridge), poisson_fit(train, null_ridge)
-    improve = 1 - deviance(test, full) / deviance(test, null)
-    th = poisson_fit(flat(draws), ridge)  # final model on everything
-    if improve < 0.01:  # doesn't predict held-out draws: don't steer picks with noise (happens on 5/40)
-        th = [0.0] * len(th)
-    b = th[:n]
-    mb = sum(b) / n
-    bj = th[n:n + (xn or 0)]
-    mj = sum(bj) / xn if xn else 0
-    return dict(b=[0] + [round(v - mb, 4) for v in b], bj=[0] + [round(v - mj, 4) for v in bj] if xn else None,
-                draws=len(draws), holdout=HOLDOUT, improve=round(improve, 4),
-                reliable=improve >= 0.01, since=prizes[0]["date"][:4], sales=statistics.median(list(sales.values())[-10:]))
+    th = poisson_fit(rows, [10.0] * (n + (xn or 0)) + [1e-6] * len(cats) + [1.0] * len(years) + [1e-6] * len(names))
+    b, bj = th[:n], th[n:n + (xn or 0)]
+    T = {nm: th[pi[nm]] for nm in names}
+    w, Ac = line_weights(key, n, d, pick, xn, prizes, sales, pat)
+    return dict(b=[0] + [round(v - sum(b) / n, 4) for v in b],
+                bj=[0] + [round(v - sum(bj) / xn, 4) for v in bj] if xn else None,
+                th={k: round(v, 4) for k, v in T.items()}, w=w, Ac=Ac, jin=T.get("jin", 0.0),
+                close=[0.0] + [T.get(f"d{k}", 0.0) for k in CLOSE],
+                deg=[0.0] + [sum(T.get(f"d{k}", 0.0) * ((x + k <= n) + (x - k >= 1)) for k in CLOSE) for x in range(1, n + 1)],
+                draws=used, since=prizes[0]["date"][:4], sales=statistics.median(list(sales.values())[-10:]))
+
+
+def line_weights(key, n, d, pick, xn, prizes, sales, pat):
+    """How the fitted draw-level terms carry over to one line. A line wins category c holding k of the m drawn
+    numbers, a random k-subset of the line; its other numbers are random undrawn ones. Ac[c] weights the line's
+    parts (see line_parts) into the expected log crowd it shares category c with; the jackpot gets (1, 1, 0, 1, 1).
+    w = the Ac of the non-jackpot prizes averaged by their share of sales (last 3 years): the ranking score.
+    Without patterns (6/49) the fit weighs a drawn number k/m, so Ac[c] = (k/m)(k/pick) on the number sum.
+    ponytail: fixed-prize categories (6/49 IV) only occur without patterns, so the pattern branch ignores them."""
+    y0 = int(prizes[-1]["date"][:4]) - 2
+    recent = [p for p in prizes if int(p["date"][:4]) >= y0 and sales.get((p["date"], p["seq"]))]
+    tot, A, om_tot, Ac = sum(sales[(p["date"], p["seq"])] for p in recent), [0.0] * 5, 0.0, {}
+    for c, (k, first5, j) in CATS[key].items():
+        m = 5 if first5 else d
+        if not pat:
+            Ac[c] = [k / m * k / pick, 0.0, 0.0, 1.0 if j else 0.0, 0.0]
+            continue
+        qi, qo = k / m, (pick - k) / (n - m)
+        qii, qoo = k * (k - 1) / (m * (m - 1)), (pick - k) * (pick - k - 1) / ((n - m) * (n - m - 1))
+        g1, g2, g1p = qi - qo, qii - 2 * qi * qo + qoo, qi * qo - qoo
+        r1 = k / pick - (m - k) / (n - pick)
+        u2, u11 = k * (k - 1) / (pick * (pick - 1)), k * (m - k) / (pick * (n - pick))
+        v2 = (m - k) * (m - k - 1) / ((n - pick) * (n - pick - 1))
+        # Joker ball: +1 where the category needs it; otherwise the draw's ball is any of the other xn-1 and
+        # carries -bj/(xn-1), which averages to +bj(yours)/(xn-1)^2 because the bj sum to zero
+        Ac[c] = [round(v, 6) for v in (g1 * r1, g2 * (u2 - 2 * u11 + v2), g2 * (u11 - v2) + g1p * r1,
+                                       (1.0 if j else 1 / (xn - 1) ** 2) if xn else 0.0, g1 * r1 if j else 0.0)]
+        if c != "I":
+            om = sum(p["cats"][c][0] * p["cats"][c][1] for p in recent if c in p["cats"]) / tot
+            A = [a + om * v for a, v in zip(A, Ac[c])]
+            om_tot += om
+    return ([round(a / om_tot, 5) for a in A] if pat else [1.0, 0.0, 0.0, 1.0, 0.0]), Ac
+
+
+def line_terms(pop, prev, g, jg):
+    """Per-number and per-Joker-ball popularity for one draw: fitted terms plus that draw's recency."""
+    th = pop["th"]
+    a = [0.0] + [pop["b"][x] + th.get("last", 0.0) * (x in prev) + th.get("gap", 0.0) * (g[x] if g else 0)
+                 for x in range(1, len(pop["b"]))]
+    aj = None
+    if pop["bj"]:
+        mj = sum(jg) / (len(jg) - 1) if jg else 0.0
+        aj = [0.0] + [pop["bj"][e] + th.get("jgap", 0.0) * ((jg[e] - mj) if jg else 0) for e in range(1, len(pop["bj"]))]
+    return a, aj
+
+
+def next_terms(pop, D, n, xn):
+    """line_terms for the draw after D."""
+    if not pop:
+        return None
+    pat = bool(pop["th"])
+    return line_terms(pop, set(D[-1]["nums"]), recency(D, n)[-1] if pat else None,
+                      recency(D, xn, True)[-1] if pat and xn else None)
 
 
 EVIDENCE_CAT = {"649": "III", "540": "III", "joker": "IV"}  # 4-number prize: many winners, always shared
@@ -496,16 +574,32 @@ def evidence(key, prizes, pop):
                 high=round(statistics.median(v for _, v in rows[-q:])))
 
 
-def ticket_pop(nums, extra, pop, last):
-    """Log popularity of a ticket: fitted per-number terms, plus two pattern terms the per-number fit can't see.
-    ponytail: the pattern weights (runs like 1-2-3-4-5-6 or 5-10-15, replaying last draw) are hand-set."""
+def line_parts(nums, extra, pop, terms):
+    """A line's popularity parts: number terms, close-pair terms, close neighbours of its numbers, Joker ball,
+    Joker ball repeating one of its numbers. Weighted by pop["w"] (ranking) or pop["Ac"][c] (crowd in prize c)."""
+    a, aj = terms
+    cl, nums = pop["close"], list(nums)
+    s2 = 0.0
+    for i, x in enumerate(nums):
+        for y in nums[i + 1:]:
+            if abs(x - y) < len(cl):
+                s2 += cl[abs(x - y)]
+    j = extra and aj
+    return (sum(a[x] for x in nums), s2, sum(pop["deg"][x] for x in nums),
+            aj[extra] if j else 0.0, pop["jin"] * (extra in nums) if j else 0.0)
+
+
+def ticket_pop(nums, extra, pop, terms):
+    """Log popularity of a line (0 = an average line), weighted over the prizes it can win."""
+    return sum(w * v for w, v in zip(pop["w"], line_parts(nums, extra, pop, terms))) if pop else 0.0
+
+
+def crowded_shape(nums):
+    """Runs of 3+ and evenly spaced lines. The fit sees too few such draws to rank them, and the one 5/40 run
+    drawn (2022-07-07) had more winners, not fewer: players do play them. So they are never suggested."""
     s = sorted(nums)
-    lp = sum(pop["b"][x] for x in s) if pop else 0.0
-    if pop and extra and pop["bj"]:
-        lp += pop["bj"][extra]
     diffs = [y - x for x, y in zip(s, s[1:])]
-    lp += 1.0 if len(set(diffs)) == 1 else 0
-    return lp + 0.3 * len(set(s) & set(last))
+    return len(set(diffs)) == 1 or any(a == b == 1 for a, b in zip(diffs, diffs[1:]))
 
 
 def split_factor(lam):
@@ -518,31 +612,33 @@ def prize_model(key, g, prizes, jackpot, pop):
     if not prizes:
         return None
     recent = prizes[-100:]
-    vals, contrib = {}, []
+    vals, contrib, wins = {}, [], {}
     for p in recent:
         for c, (w, v, r) in p["cats"].items():
+            wins.setdefault(c, []).append(w)
             if c == "I":
                 if not w:
                     contrib.append(v)
             elif w:
                 vals.setdefault(c, []).append(v)
-    typical = {c: (statistics.median(v), max(v) - min(v) < 0.01) for c, v in vals.items()}
+    # (median prize, fixed amount?, mean winners per draw)
+    typical = {c: (statistics.median(v), max(v) - min(v) < 0.01, statistics.mean(wins[c])) for c, v in vals.items()}
     J = (jackpot or recent[-1]["cats"]["I"][2]) + (statistics.median(contrib) if contrib else 0)
     lines = (pop["sales"] if pop else 0) / g["price"]
     return dict(J=J, typical=typical, lines=lines)
 
 
-def line_ev(key, probs, pm, mult, pick, drawn):
-    """Expected lei back for one line whose popularity is `mult` x the average ticket's (before tax).
-    A category-k win shares the pot with holders of those k numbers: by the fit's k/m rule their crowd scales
-    by mult^((k/m)(k/pick)). ponytail: treats the k hit numbers as average for the ticket."""
+def line_ev(key, probs, pm, crowd=None):
+    """Expected lei back for one line (before tax). crowd[c]: how many players share category c with this line,
+    relative to an average line (missing = 1). A shared prize is the pot over 1 + K other winners, K ~ Poisson(lam):
+    a less crowded line gains about 1/crowd where many win, and little where the prize usually has 0-2 winners."""
     if not pm:
         return None, None
-    keep = split_factor(pm["lines"] * probs["I"] * mult)
+    crowd = crowd or {}
+    keep = split_factor(pm["lines"] * probs["I"] * crowd.get("I", 1.0))
     ev = probs["I"] * pm["J"] * keep
-    for c, (val, fixed) in pm["typical"].items():
-        k, first5, _ = CATS[key][c]
-        ev += probs[c] * (val if fixed else val * mult ** (-(k / (5 if first5 else drawn)) * (k / pick)))
+    for c, (val, fixed, lam) in pm["typical"].items():
+        ev += probs[c] * (val if fixed else val * split_factor(lam * crowd.get(c, 1.0)) / split_factor(lam))
     return ev, keep
 
 
@@ -572,40 +668,59 @@ def p_any(key, n, d, k, xn):
     return p
 
 
-def make_picks(key, g, D, pop, probs, pm, seed):
+def make_picks(key, g, D, pop, probs, pm, seed, lift=None):
     n, pick, xn = g["n"], g["pick"], g["extra"]
-    rnd, last, q = random.Random(seed), D[-1]["nums"], trend_weights(D, n)
+    rnd, q, terms = random.Random(seed), trend_weights(D, n), next_terms(pop, D, n, xn)
+    dot = lambda w, v: sum(a * b for a, b in zip(w, v))
     pool = []
-    for _ in range(60000):
+    while len(pool) < 60000:
         c = sorted(rnd.sample(range(1, n + 1), pick))
+        if crowded_shape(c):
+            continue
         e = rnd.randint(1, xn) if xn else None
-        pool.append((ticket_pop(c, e, pop, last), c, e))
-    norm = sum(math.exp(lp) for lp, _, _ in pool) / len(pool)  # average ticket = 1x
+        parts = line_parts(c, e, pop, terms) if pop else None
+        pool.append((dot(pop["w"], parts) if pop else 0.0, c, e, parts))
+    if pop:  # an average line = 1x, overall and in each prize
+        norm = sum(math.exp(t[0]) for t in pool) / len(pool)
+        cnorm = {c: sum(math.exp(dot(A, t[3])) for t in pool) / len(pool) for c, A in pop["Ac"].items()}
+        crowd = lambda parts: {c: math.exp(dot(A, parts)) / cnorm[c] for c, A in pop["Ac"].items()}
     pool.sort(key=lambda t: t[0])
+    if pop and pm and lift:
+        # calibrate: the fit, taken at face value, promises its least popular 5% more than the walk-forward test
+        # (picks_backtest, same 5%) actually paid them. Damp each crowd to crowd^a so the two agree.
+        # ponytail: one a for all prizes and all of the ranking; per-prize calibration if the track record disagrees
+        side = lambda cr: line_ev(key, probs, dict(pm, J=0.0), cr)[0]  # prizes other than the jackpot
+        top = pool[:len(pool) // 20]
+        claimed = sum(side(crowd(t[3])) for t in top) / len(top) / side(None)
+        a = min(1.0, max(0.0, math.log(lift) / math.log(claimed))) if claimed > 1 and lift > 1 else 0.0
+        raw = crowd
+        crowd = lambda parts: {c: v ** a for c, v in raw(parts).items()}
 
-    def card(lp, c, e):
-        mult = math.exp(lp) / norm
-        ev, keep = line_ev(key, probs, pm, mult, pick, g["drawn"])
-        return dict(nums=c, extra=e, mult=round(mult, 3), ev=ev and round(ev, 3), keep=keep and round(keep, 4),
+    def card(lp, c, e, parts):
+        if not pop:  # no reliable model: an unranked spread, nothing to claim per line
+            return dict(nums=c, extra=e, mult=None, ev=None, keep=None, trend=trend_score(c, q, n))
+        ev, keep = line_ev(key, probs, pm, crowd(parts))
+        return dict(nums=c, extra=e, mult=round(math.exp(lp) / norm, 3), ev=ev and round(ev, 3), keep=keep and round(keep, 4),
                     trend=trend_score(c, q, n))
 
     chosen = []
     for overlap in (1, 2, 3, pick):  # least popular first; spread the board, loosening only when needed
-        for lp, c, e in pool[:6000]:
+        for lp, c, e, parts in pool[:6000]:
             if len(chosen) == TICKETS:
                 break
             if all(c != o["nums"] and len(set(c) & set(o["nums"])) <= overlap for o in chosen):
-                chosen.append(card(lp, c, e))
-    avg_ev, avg_keep = line_ev(key, probs, pm, 1.0, pick, g["drawn"])
+                chosen.append(card(lp, c, e, parts))
+    avg_ev, avg_keep = line_ev(key, probs, pm)
 
     systems = {}
     for k in range(pick + 1, pick + 5):  # system tickets: k numbers = every pick-sized line among them
         cand = []
-        for _ in range(15000):
+        while len(cand) < 15000:
             c = sorted(rnd.sample(range(1, n + 1), k))
-            cand.append((ticket_pop(c, None, pop, last), rnd.random(), c))  # random tie-break: no bias to low numbers
+            if not crowded_shape(c):
+                cand.append((ticket_pop(c, None, pop, terms), rnd.random(), c))  # random tie-break: no bias to low numbers
         cand.sort()
-        e = min(range(1, xn + 1), key=lambda x: pop["bj"][x]) if xn and pop else (1 if xn else None)
+        e = min(range(1, xn + 1), key=lambda x: terms[1][x]) if xn and pop else (1 if xn else None)
         out = []
         for _, _, c in cand[:2000]:
             if len(out) == 3:
@@ -613,7 +728,7 @@ def make_picks(key, g, D, pop, probs, pm, seed):
             if any(len(set(c) & set(o["nums"])) > k // 2 for o in out):
                 continue
             lines = list(combinations(c, pick))
-            ev = sum(line_ev(key, probs, pm, math.exp(ticket_pop(ln, e, pop, last)) / norm, pick, g["drawn"])[0] or 0 for ln in lines)
+            ev = sum(line_ev(key, probs, pm, crowd(line_parts(ln, e, pop, terms)) if pop else None)[0] or 0 for ln in lines)
             out.append(dict(nums=c, extra=e, lines=len(lines), cost=len(lines) * g["price"],
                             p_jackpot=len(lines) * probs["I"], p_any=p_any(key, g["n"], g["drawn"], k, xn),
                             ev=round(ev, 2) if pm else None, trend=trend_score(c, q, n)))
@@ -621,12 +736,18 @@ def make_picks(key, g, D, pop, probs, pm, seed):
     return chosen, systems, dict(ev=avg_ev and round(avg_ev, 3), keep=avg_keep and round(avg_keep, 4))
 
 
+FIXED = {("649", "IV")}  # fixed-amount prizes (not shared); prize_model detects the same from the data
+
+
 def payout(key, prize_row, cat):
-    """What a winning line actually received that draw (sole winner of a rolled-over category gets the pot)."""
+    """What one more winning line would have received that draw: the category's money shared with the official
+    winners, or the whole pot if nobody won (the pot carried forward already includes that draw's contribution)."""
     if not prize_row or cat not in prize_row["cats"]:
         return 0.0
     w, v, r = prize_row["cats"][cat]
-    return v if w else v + r
+    if (key, cat) in FIXED and w:
+        return v
+    return v * w / (w + 1) if w else max(v, r)
 
 
 def track_record(key, g, ledger, D, prizes):
@@ -697,6 +818,75 @@ def track_record(key, g, ledger, D, prizes):
     return dict(dates=dates[::-1], summary=summary, trend=trend, candidate=candidate or None, lab=lab or None)
 
 
+def picks_backtest(key, g, P, D, pool=4000, keep=0.05, seed=11, boot=300):
+    """Walk-forward test of the line ranking on the official prize tables. Each year, popularity is fitted on earlier
+    years only. Before each draw the least popular lines of a fixed random pool are kept (ranked with that draw's
+    recency terms) and paid what the draw's table paid their category (shared with one more winner).
+    Luck is removed: any line wins category c with probability exactly p_c, so (share of kept lines that won c - p_c)
+    x (typical prize of c that year) averages zero whatever the model, and is subtracted. What remains is the one
+    thing a ranking can do: win when the prize is bigger. Categories with >= 20 winners in a typical draw only
+    (the rare ones are too noisy to judge). ponytail: pool of 4000 keeps it to seconds; the research harness used
+    200,000 lines and found the same lifts."""
+    n, d, pick, xn = g["n"], g["drawn"], g["pick"], g["extra"]
+    probs, rnd = cat_probs(key, n, d, pick, xn), random.Random(seed)
+    cats = [c for c in CATS[key] if c != "I" and statistics.median([p["cats"][c][0] for p in P if c in p["cats"]] or [0]) >= 20]
+    mask = lambda xs: sum(1 << x for x in xs)
+    at = {(r["date"], r["seq"]): i for i, r in enumerate(D)}
+    gap, jgap = recency(D, n), recency(D, xn, True) if xn else None
+    lines = []
+    while len(lines) < pool:  # same candidates as the picks: no runs or evenly spaced lines
+        c = sorted(rnd.sample(range(1, n + 1), pick))
+        if not crowded_shape(c):
+            lines.append((c, rnd.randint(1, xn) if xn else None, mask(c)))
+    k = int(pool * keep)
+    draws = []  # per test draw: (year, {cat: (share of kept lines that won it, prize)})
+    for y in sorted({p["date"][:4] for p in P}):
+        pop = fit_popularity(key, n, d, pick, xn, [p for p in P if p["date"][:4] < y], D)
+        if not pop:
+            continue
+        w = pop["w"]
+        static = [ticket_pop(c, None, pop, ([0.0] * (n + 1), None)) for c, _, _ in lines]  # close pairs, neighbours
+        jin = pop["jin"]
+        for p in P:
+            i = at.get((p["date"], p["seq"]))
+            if p["date"][:4] != y or not p["nums"] or not i:
+                continue
+            a, aj = line_terms(pop, set(D[i - 1]["nums"]), gap[i], jgap[i] if xn else None)
+            score = [s + w[0] * sum(map(a.__getitem__, c)) + ((w[3] * aj[e] + w[4] * jin * (e in c)) if aj else 0.0)
+                     for s, (c, e, _) in zip(static, lines)]
+            kept = sorted(range(pool), key=score.__getitem__)[:k]
+            dm, first5, won = mask(p["nums"]), mask(p["nums"][:5]), dict.fromkeys(cats, 0)
+            for t in kept:
+                c, e, lm = lines[t]
+                hits = bin(lm & dm).count("1")
+                cat = hits and prize_category(key, hits, e == p["extra"] if xn else lm == first5)
+                if cat in won:
+                    won[cat] += 1
+            draws.append((y, {c: (won[c] / k, payout(key, p, c)) for c in cats}))
+    if len(draws) < 100:
+        return None
+    typical = {}  # (year, cat) -> [sum, count] of prizes, for the leave-one-out mean
+    for y, row in draws:
+        for c, (_, pay) in row.items():
+            t = typical.setdefault((y, c), [0.0, 0])
+            t[0], t[1] = t[0] + pay, t[1] + 1
+    model, chance = [], []
+    for y, row in draws:
+        a = b = 0.0
+        for c, (share, pay) in row.items():
+            s, cnt = typical[(y, c)]
+            a += share * pay - (share - probs[c]) * (s - pay) / max(1, cnt - 1)
+            b += probs[c] * pay
+        model.append(a)
+        chance.append(b)
+    N = len(draws)
+    lifts = sorted(sum(model[i] for i in idx) / sum(chance[i] for i in idx)
+                   for idx in ([rnd.randrange(N) for _ in range(N)] for _ in range(boot)))
+    return dict(draws=N, since=draws[0][0], cats=cats, kept=round(100 * keep), lift=round(sum(model) / sum(chance), 3),
+                lo=round(lifts[boot // 20], 3), hi=round(lifts[-boot // 20], 3),
+                model=round(sum(model) / N, 3), random=round(sum(chance) / N, 3))
+
+
 def next_draws(now, k=4):
     out, day = [], now.date()
     while len(out) < k:
@@ -753,11 +943,14 @@ def analyze(games, draws, jackpots, announcements, prizes):
         P = prizes.get(key, [])
         for p in P:
             p["price"] = g["price"]  # ponytail: today's price for all years; year effects absorb old prices
-        pop = fit_popularity(key, n, d, pick, xn, P)
+        fit = fit_popularity(key, n, d, pick, xn, P, D)
+        test = fit and picks_backtest(key, g, P, D)
+        reliable = bool(test and test["lo"] > 1)  # steer picks only if, walk-forward, its picks were paid more
+        pop = fit if reliable else None
         jp = jackpots.get(key, [])
-        pm = prize_model(key, g, P, jp[-1]["lei"] if jp else None, pop)
-        picks, systems, avg = make_picks(key, g, D, pop, probs, pm, seed=len(D))
-        lower = sum(probs[c] * v for c, (v, _) in (pm["typical"].items() if pm else []))
+        pm = prize_model(key, g, P, jp[-1]["lei"] if jp else None, fit)
+        picks, systems, avg = make_picks(key, g, D, pop, probs, pm, seed=len(D), lift=test and test["lift"])
+        lower = sum(probs[c] * v for c, (v, *_) in (pm["typical"].items() if pm else []))
         keep_avg = avg["keep"] or 1
         out["games"][key] = dict(
             name=g["name"], n=n, drawn=d, pick=pick, extra=xn, price=g["price"],
@@ -775,18 +968,17 @@ def analyze(games, draws, jackpots, announcements, prizes):
             pairs=dict(expected=round(exp_pair, 1), top=top_pairs),
             backtest=backtest(D, n, d, pick, MIN_WIN[key][0]),
             structure=structure_tests(D, n, d),
-            popularity=pop and dict(mult=[round(math.exp(v), 3) for v in pop["b"]],
-                                    joker_mult=[round(math.exp(v), 3) for v in pop["bj"]] if pop["bj"] else None,
-                                    draws=pop["draws"], since=pop["since"], holdout=pop["holdout"], improve=pop["improve"],
-                                    reliable=pop["reliable"],
-                                    evidence=evidence(key, P, pop) if pop["reliable"] else None),
+            popularity=fit and dict(mult=[round(math.exp(v), 3) for v in fit["b"]],
+                                    joker_mult=[round(math.exp(v), 3) for v in fit["bj"]] if fit["bj"] else None,
+                                    draws=fit["draws"], since=fit["since"], patterns=fit["th"], test=test, reliable=reliable,
+                                    evidence=evidence(key, P, fit) if reliable else None),
             picks=picks, systems=systems,
             lab=lab_ticket(key, D, next_draws(now)[0][:10], n, pick),
             candidate=dict(nums=sorted(sorted(range(1, n + 1), key=lambda x: (-trend_weights(D, n)[x], x))[:pick]), extra=None,
                            rule="Hot numbers, last ~50 draws", registered="2026-10-08"),
             ev=pm and dict(jackpot=round(pm["J"]), as_of=jp[-1]["date"] if jp else P[-1]["date"], price=g["price"],
                            lines=round(pm["lines"]), ev_avg=avg["ev"], keep_avg=avg["keep"],
-                           prizes={"I": round(pm["J"]), **{c: round(v, 2) for c, (v, _) in pm["typical"].items()}},
+                           prizes={"I": round(pm["J"]), **{c: round(v, 2) for c, (v, *_) in pm["typical"].items()}},
                            breakeven=round((g["price"] - lower) / probs["I"] / keep_avg), history=jp[-60:]),
             p_jackpot=probs["I"])
     return out
@@ -804,7 +996,12 @@ if __name__ == "__main__":  # self-check: math + a fair simulated history must l
     bt = backtest(fake, 49, 6, 6)
     for name, m in bt["models"].items():  # on truly random data no system may "win" by > 3 SE
         assert m.get("llr", 0) < 3 * m.get("se", 0) + 0.5 and m["z"] < 3.5, (name, m)
-    assert ticket_pop([1, 2, 3, 4, 5, 6], None, None, []) > ticket_pop([33, 38, 41, 44, 46, 49], None, None, [])
+    assert ticket_pop([1, 2, 3, 4, 5, 6], None, None, None) == 0.0  # no model: every line is average
+    toy = dict(b=[0.0] * 50, bj=None, th={}, close=[0.0, -0.3, -0.1, 0.0], jin=0.0, deg=[0.0] * 50, w=[1.0, 1.0, 0.0, 1.0, 1.0])
+    assert abs(ticket_pop([1, 2, 4, 20, 30, 40], None, toy, ([0.0] * 50, None)) - (-0.3 - 0.1)) < 1e-12  # 1-2, 2-4
+    assert crowded_shape([5, 10, 15, 20, 25, 30]) and crowded_shape([3, 9, 10, 11, 30]) and not crowded_shape([3, 9, 10, 12, 30])
+    assert payout("649", dict(cats={"IV": [7000, 50.0, 0]}), "IV") == 50.0
+    assert payout("649", dict(cats={"III": [3, 600.0, 0]}), "III") == 450.0
     assert abs(sum(cat_probs("joker", 45, 5, 5, 20).values()) - p_any("joker", 45, 5, 5, 20)) < 1e-12
     assert abs(1 / cat_probs("540", 40, 6, 5, None)["II"] - 131602) < 1
     # popularity fit must recover planted popularity from simulated winner counts
@@ -825,12 +1022,12 @@ if __name__ == "__main__":  # self-check: math + a fair simulated history must l
                         break
                     y += 1
             cats[c] = [y, 0, 0]
-        sim.append(dict(date=f"{2012 + t // 100}-01-01", seq=1, nums=S, extra=None, cats=cats, fund=0, price=1))
+        sim.append(dict(date=f"{2012 + t // 100}-01-01", seq=t, nums=S, extra=None, cats=cats, fund=0, price=1))
     sales_series_orig = globals()["sales_series"]
     globals()["sales_series"] = lambda P: {(p["date"], p["seq"]): 2e6 for p in P}
-    fit = fit_popularity("649", 49, 6, 6, None, sim)
+    fit = fit_popularity("649", 49, 6, 6, None, sim, sim)
     globals()["sales_series"] = sales_series_orig
     centred = [v - sum(true_b[1:]) / 49 for v in true_b]
     err = max(abs(fit["b"][x] - centred[x]) for x in range(1, 50))
-    assert err < 0.06 and fit["improve"] > 0.2, (err, fit["improve"])
-    print("model ok; popularity fit err", round(err, 3), "holdout improvement", fit["improve"])
+    assert err < 0.06, err
+    print("model ok; popularity fit err", round(err, 3))

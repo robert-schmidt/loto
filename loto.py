@@ -110,9 +110,10 @@ def scrape(con, full):
 
 
 def num(s):
-    if re.fullmatch(r"\d{1,3}(,\d{3})+\.\d\d", s):  # a few cells use English format: 1,804,236.20
-        return float(s.replace(",", ""))
-    return float(s.replace(".", "").replace(",", "."))
+    """loto.ro mixes number formats (mostly on special draws): 1.804.236,20  1,804,236.20  8.241.99  30.00  10.710.
+    A final group of 1-2 digits is the decimals; every other . or , separates thousands."""
+    m = re.fullmatch(r"([\d.,]*?)(?:[.,](\d{1,2}))?", s)
+    return float(re.sub(r"[.,]", "", m[1]) + "." + (m[2] or "0"))
 
 
 def parse_prizes(page, label):
@@ -161,10 +162,6 @@ def scrape_prizes(con, full):
                 continue
             con.executemany("INSERT OR REPLACE INTO prizes VALUES(?,?,?,?,?,?,?)",
                             [(key, d, s, n and json.dumps(n), x, json.dumps(c), f) for d, s, n, x, c, f in rows])
-            # official numbers fill dates the loto49.ro archive is missing (it skips many 5/40 draws)
-            con.executemany("INSERT INTO draws SELECT ?,?,?,?,? WHERE NOT EXISTS "
-                            "(SELECT 1 FROM draws WHERE game=? AND date=?)",
-                            [(key, d, s, json.dumps(n), x, key, d) for d, s, n, x, c, f in rows if n])
             if full:
                 print(f"  prizes {key} {y}-{m:02}: {len(rows)}", file=sys.stderr)
                 time.sleep(0.3)  # be polite to loto.ro
@@ -209,6 +206,25 @@ def load(con):
     prizes = {k: [] for k in GAMES}
     for key, d, seq, nums, extra, cats, fund in con.execute("SELECT * FROM prizes ORDER BY date, seq"):
         prizes[key].append(dict(date=d, seq=seq, nums=nums and json.loads(nums), extra=extra, cats=json.loads(cats), fund=fund))
+    # loto.ro's own numbers win over the loto49.ro archive, which has typos, repeated rows and missing special draws.
+    # An archive row is replaced by the official row with the same numbers; archive rows loto.ro doesn't list are
+    # kept only while the archive has more draws that date than loto.ro.
+    for key, g in GAMES.items():
+        valid = lambda p: (p["nums"] and len(set(p["nums"])) == len(p["nums"]) == g["drawn"] and all(1 <= x <= g["n"] for x in p["nums"])
+                           and (not g["extra"] or (p["extra"] and 1 <= p["extra"] <= g["extra"])))
+        official, archive, rows = {}, {}, []
+        for p in prizes[key]:
+            if valid(p):
+                official.setdefault(p["date"], []).append(dict(date=p["date"], seq=p["seq"], nums=p["nums"], extra=p["extra"]))
+        for x in draws[key]:
+            archive.setdefault(x["date"], []).append(x)
+        for d in sorted(set(official) | set(archive)):
+            offs, arch = official.get(d, []), archive.get(d, [])
+            known = [sorted(o["nums"]) for o in offs]
+            rest = [x for x in arch if sorted(x["nums"]) not in known][:max(0, len(arch) - len(offs))]
+            rows += sorted(offs + rest, key=lambda x: x["seq"])
+        # the same balls in the same order twice running is the archive repeating a row, not a draw
+        draws[key] = [x for i, x in enumerate(rows) if not i or x["nums"] != rows[i - 1]["nums"]]
     return draws, jp, json.loads(ann[0]) if ann else [], prizes
 
 

@@ -318,7 +318,7 @@ function render() {
     ? `Saved ${new Date(g.saved_at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })} for this draw. They will be scored against the result below.`
     : `Provisional. These get saved for scoring once the latest results are in.`;
   $("#tickets").innerHTML = g.picks.slice(1, n).map((t, i) => ticket(t, i + 1, g)).join("");
-  $("#truth").innerHTML = `Ranked by payback, strongest first. The first tickets share at most one number with each other, so a set covers more of the board.
+  $("#truth").innerHTML = `${g.popularity?.reliable ? "Ranked by payback, strongest first." : "An unranked random spread: no tested popularity model for this game yet."} The first tickets share at most one number with each other, so a set covers more of the board.
     The trend score is our experiment: how much a ticket leans on recently frequent numbers. It is saved with each pick, and the track record shows whether it means anything.`;
 
   // next draw
@@ -367,7 +367,9 @@ function render() {
     `<tr><td><b>Pure chance</b></td><td class="num"><b>${fmt(bt.expected_hits, 3)}</b></td><td class="num"><b>${fmt(bt.p_prize * 100, 2)}%</b></td><td></td></tr>`;
   $("#btOos").innerHTML = `Out-of-sample check: the system that did best on the first half of history (${o.model}) was then tested on the second half.
     Its score went from ${fmt(o.first, 2)} to ${fmt(o.second, 2)}, and hits from ${fmt(o.hits_first, 3)} to ${fmt(o.hits_second, 3)} per ticket, against ${fmt(bt.expected_hits, 3)} for chance.
-    An edge that was real would have held up.`;
+    An edge that was real would have held up.<br><br>A larger study (November 2026) searched six families of predictors (ball bias, serial dependence, draw order,
+    calendar and cross-game links, machine learning, universal pattern learners), paid for every configuration it tried, froze 24 predictors on draws up to 2022,
+    and scored them once on the 414 unseen draws of 2023–2026. None beat chance. The best lead, low numbers in Thursday 6/49 draws, came out at half its earlier size: not confirmed.`;
 
   // fairness
   const f = g.fairness, verdict = p => p < 0.01 ? "unusually uneven, worth watching" : "consistent with a fair draw";
@@ -640,15 +642,20 @@ function track(g) {
 function popularity(g) {
   const p = g.popularity;
   if (!p) { $("#popLede").textContent = "Not enough official winner data yet for this game."; $("#popTop").innerHTML = ""; return; }
+  const t = p.test;
   if (!p.reliable) {
-    $("#popLede").textContent = `Fitted on official winner counts of ${fmt(p.draws)} draws since ${p.since}, but it doesn't predict the ${p.holdout} held-back draws
-      (${g.name} has too few winners per draw to learn from). So tickets here only avoid number patterns and last draw's numbers.`;
+    $("#popLede").textContent = `Fitted on official winner counts of ${fmt(p.draws)} draws since ${p.since}, but ${t
+      ? `in a walk-forward test its least popular lines were not paid clearly more than random lines (${fmt(t.lift, 2)}×, range ${fmt(t.lo, 2)}–${fmt(t.hi, 2)})`
+      : "there isn't enough later history yet to test it walk-forward"}, so it doesn't steer the tickets here: they are an unranked spread.`;
     $("#popTop").innerHTML = "";
     return;
   }
-  $("#popLede").textContent = `Loteria Română publishes how many tickets won each prize in every draw. When popular numbers are drawn, many more tickets win than sales alone predict.
-    Fitting that across ${fmt(p.draws)} draws since ${p.since} shows how often players pick each number. On the last ${p.holdout} draws, held back from the fit, it explains
-    ${fmt(p.improve * 100)}% of the swings in winner counts. Suggested tickets lean on the least popular numbers.`;
+  const pt = p.patterns || {}, x = v => fmt(Math.exp(v), 2);
+  $("#popLede").innerHTML = `Loteria Română publishes how many tickets won each prize in every draw. When popular numbers are drawn, many more tickets win than sales alone predict.
+    Fitting that across ${fmt(p.draws)} draws since ${p.since} shows how often players pick each number${pt.d1 != null ? `, and what they avoid:
+    numbers next to each other (${x(pt.d1)}× as many players per such pair) and last draw's numbers (${x(pt.last)}× each)${pt.jin != null ? `, while many repeat one of their numbers as the Joker (${x(pt.jin)}×)` : ""}` : ""}.
+    <br><br>Does it pay? Walk-forward since ${t.since}: before each of ${fmt(t.draws)} draws, with the model fitted on earlier years only, the ${t.kept}% least popular lines
+    were paid <b>${fmt(t.lift, 2)}×</b> what random lines got in the prizes with many winners (range ${fmt(t.lo, 2)}–${fmt(t.hi, 2)}), after removing luck. Suggested tickets are those lines.`;
   const ranked = p.mult.map((m, n) => [n, m]).slice(1).sort((a, b) => b[1] - a[1]);
   const chip = ([n, m]) => `<span>${n}: ${fmt(m, 2)}×</span>`;
   $("#popTop").innerHTML = `<p class="muted" style="margin-top:8px">Most picked</p><div class="chips">${ranked.slice(0, 8).map(chip).join("")}</div>
